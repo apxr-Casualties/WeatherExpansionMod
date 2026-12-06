@@ -98,6 +98,15 @@ void destroyAllBuffers(WeatherSimHandle* h) {
     freeBuf(h->d.d_patchType);
     freeBuf(h->d.d_precipGrid);
 
+    freeBuf(h->d.d_coupleTemp);
+    freeBuf(h->d.d_coupleWindU);
+    freeBuf(h->d.d_coupleWindV);
+    freeBuf(h->d.d_coupleSnow);
+    freeBuf(h->d.d_steamTileX);
+    freeBuf(h->d.d_steamTileY);
+    freeBuf(h->d.d_steamVapor);
+    freeBuf(h->d.d_steamHeat);
+
     if (h->evStart) { cudaEventDestroy(h->evStart); h->evStart = nullptr; }
     if (h->evStop)  { cudaEventDestroy(h->evStop);  h->evStop = nullptr; }
     if (h->stream)  { cudaStreamDestroy(h->stream); h->stream = nullptr; }
@@ -692,6 +701,87 @@ WEATHER_API int32_t WeatherSim_PopFluidEvents(
     if (err == cudaSuccess) err = cudaStreamSynchronize(handle->stream);
     handle->lastCudaError = (int32_t)err;
     return (err == cudaSuccess) ? toCopy : -1;
+}
+
+WEATHER_API int32_t WeatherSim_ReadFluidCouplingWindow(
+    WeatherSimHandle* handle,
+    int32_t tileX0,
+    int32_t tileY0,
+    int32_t tilesW,
+    int32_t tilesH,
+    int32_t consumeSnowAccum,
+    float* outTempC,
+    float* outWindU,
+    float* outWindV,
+    float* outSnowDeposit)
+{
+    if (!handle || tilesW <= 0 || tilesH <= 0 || !outTempC || !outWindU || !outWindV || !outSnowDeposit)
+        return -1;
+
+    int32_t count = tilesW * tilesH;
+    if (count > handle->d.coupleCapacity) {
+        freeBuf(handle->d.d_coupleTemp);
+        freeBuf(handle->d.d_coupleWindU);
+        freeBuf(handle->d.d_coupleWindV);
+        freeBuf(handle->d.d_coupleSnow);
+        uint64_t added = 0;
+        cudaError_t e1 = allocBuf(&handle->d.d_coupleTemp, (size_t)count, added);
+        cudaError_t e2 = allocBuf(&handle->d.d_coupleWindU, (size_t)count, added);
+        cudaError_t e3 = allocBuf(&handle->d.d_coupleWindV, (size_t)count, added);
+        cudaError_t e4 = allocBuf(&handle->d.d_coupleSnow, (size_t)count, added);
+        if (e1 != cudaSuccess || e2 != cudaSuccess || e3 != cudaSuccess || e4 != cudaSuccess)
+            return -2;
+        handle->d.coupleCapacity = count;
+        handle->allocatedVramBytes += added;
+    }
+
+    cudaError_t err = launchReadFluidCouplingWindow(handle, tileX0, tileY0, tilesW, tilesH, consumeSnowAccum);
+    size_t bytes = (size_t)count * sizeof(float);
+    if (err == cudaSuccess) err = cudaMemcpyAsync(outTempC, handle->d.d_coupleTemp, bytes, cudaMemcpyDeviceToHost, handle->stream);
+    if (err == cudaSuccess) err = cudaMemcpyAsync(outWindU, handle->d.d_coupleWindU, bytes, cudaMemcpyDeviceToHost, handle->stream);
+    if (err == cudaSuccess) err = cudaMemcpyAsync(outWindV, handle->d.d_coupleWindV, bytes, cudaMemcpyDeviceToHost, handle->stream);
+    if (err == cudaSuccess) err = cudaMemcpyAsync(outSnowDeposit, handle->d.d_coupleSnow, bytes, cudaMemcpyDeviceToHost, handle->stream);
+    if (err == cudaSuccess) err = cudaStreamSynchronize(handle->stream);
+
+    handle->lastCudaError = (int32_t)err;
+    return (int32_t)err;
+}
+
+WEATHER_API int32_t WeatherSim_InjectVaporAndHeat(
+    WeatherSimHandle* handle,
+    const int32_t* tileXs,
+    const int32_t* tileYs,
+    const float* vaporDeltas,
+    const float* heatDeltasC,
+    int32_t count)
+{
+    if (!handle || count <= 0) return 0;
+    if (!tileXs || !tileYs || !vaporDeltas || !heatDeltasC) return -1;
+
+    if (count > handle->d.steamCapacity) {
+        freeBuf(handle->d.d_steamTileX);
+        freeBuf(handle->d.d_steamTileY);
+        freeBuf(handle->d.d_steamVapor);
+        freeBuf(handle->d.d_steamHeat);
+        uint64_t added = 0;
+        cudaError_t e1 = allocBuf(&handle->d.d_steamTileX, (size_t)count, added);
+        cudaError_t e2 = allocBuf(&handle->d.d_steamTileY, (size_t)count, added);
+        cudaError_t e3 = allocBuf(&handle->d.d_steamVapor, (size_t)count, added);
+        cudaError_t e4 = allocBuf(&handle->d.d_steamHeat, (size_t)count, added);
+        if (e1 != cudaSuccess || e2 != cudaSuccess || e3 != cudaSuccess || e4 != cudaSuccess)
+            return -2;
+        handle->d.steamCapacity = count;
+        handle->allocatedVramBytes += added;
+    }
+
+    cudaError_t err = cudaMemcpyAsync(handle->d.d_steamTileX, tileXs, (size_t)count * sizeof(int32_t), cudaMemcpyHostToDevice, handle->stream);
+    if (err == cudaSuccess) err = cudaMemcpyAsync(handle->d.d_steamTileY, tileYs, (size_t)count * sizeof(int32_t), cudaMemcpyHostToDevice, handle->stream);
+    if (err == cudaSuccess) err = cudaMemcpyAsync(handle->d.d_steamVapor, vaporDeltas, (size_t)count * sizeof(float), cudaMemcpyHostToDevice, handle->stream);
+    if (err == cudaSuccess) err = cudaMemcpyAsync(handle->d.d_steamHeat, heatDeltasC, (size_t)count * sizeof(float), cudaMemcpyHostToDevice, handle->stream);
+    if (err == cudaSuccess) err = launchInjectVaporAndHeat(handle, count);
+
+    handle->lastCudaError = (int32_t)err;
+    return (int32_t)err;
 }
 
 WEATHER_API int32_t WeatherSim_GetStats(WeatherSimHandle* handle, WeatherSimStats* outStats) {

@@ -40,6 +40,7 @@ namespace WeatherExpansionMod.Runtime
     internal sealed class WeatherSimulationHost : MonoBehaviour
     {
         public static WeatherSimulationHost? Instance { get; private set; }
+        internal static volatile bool ExternalFluidModActive;
 
         public const int PrecipGridW = 44;
         public const int PrecipGridH = 28;
@@ -153,6 +154,22 @@ namespace WeatherExpansionMod.Runtime
         private bool _outHasHoverSample;
 
         private readonly List<WeatherFluidEvent> _outFluidEvents = new List<WeatherFluidEvent>(256);
+
+        // Soft-compatibility bridge state for external physical fluid/snow mods (zero overhead when unused)
+        private bool _inCoupleReqValid;
+        private int _inCoupleGlobalX0, _inCoupleGlobalY0, _inCoupleW, _inCoupleH;
+        private readonly List<int> _inSteamTileX = new List<int>(256);
+        private readonly List<int> _inSteamTileY = new List<int>(256);
+        private readonly List<float> _inSteamVapor = new List<float>(256);
+        private readonly List<float> _inSteamHeat = new List<float>(256);
+
+        private float[] _outCoupleTemp = Array.Empty<float>();
+        private float[] _outCoupleWindU = Array.Empty<float>();
+        private float[] _outCoupleWindV = Array.Empty<float>();
+        private float[] _outCoupleSnow = Array.Empty<float>();
+        private int _outCoupleX0, _outCoupleY0, _outCoupleW, _outCoupleH, _outCoupleSeq;
+        private int _lastConsumedCoupleSeq;
+        private readonly List<WeatherFluidEvent> _extHydroEvents = new List<WeatherFluidEvent>(256);
 
         // Main-thread reusable physics buffers
         private readonly Collider2D[] _overlapColliders = new Collider2D[512];
@@ -321,6 +338,92 @@ namespace WeatherExpansionMod.Runtime
             lock (_inLock)
             {
                 _inFullMapReq = req;
+            }
+        }
+
+        public bool TryCopyFluidCouplingWindow(
+            int globalTileX0,
+            int globalTileY0,
+            int tilesW,
+            int tilesH,
+            float[] outTempC,
+            float[] outWindU,
+            float[] outWindV,
+            float[] outSnowDeposit)
+        {
+            if (!IsReady || tilesW <= 0 || tilesH <= 0) return false;
+            int n = tilesW * tilesH;
+            if (outTempC.Length < n || outWindU.Length < n || outWindV.Length < n || outSnowDeposit.Length < n)
+                return false;
+
+            lock (_inLock)
+            {
+                _inCoupleReqValid = true;
+                _inCoupleGlobalX0 = globalTileX0;
+                _inCoupleGlobalY0 = globalTileY0;
+                _inCoupleW = tilesW;
+                _inCoupleH = tilesH;
+            }
+
+            lock (_outLock)
+            {
+                if (_outCoupleSeq == 0 || _outCoupleW != tilesW || _outCoupleH != tilesH || _outCoupleTemp.Length < n)
+                    return false;
+
+                Array.Copy(_outCoupleTemp, outTempC, n);
+                Array.Copy(_outCoupleWindU, outWindU, n);
+                Array.Copy(_outCoupleWindV, outWindV, n);
+
+                // Only hand over accumulated snow once per fresh worker sample so snow is never double-spawned!
+                if (_outCoupleSeq != _lastConsumedCoupleSeq)
+                {
+                    Array.Copy(_outCoupleSnow, outSnowDeposit, n);
+                    Array.Clear(_outCoupleSnow, 0, n);
+                    _lastConsumedCoupleSeq = _outCoupleSeq;
+                }
+                else
+                {
+                    Array.Clear(outSnowDeposit, 0, n);
+                }
+                return true;
+            }
+        }
+
+        public int DrainExternalHydrologyEvents(int[] outTileXs, int[] outTileYs, int[] outDeltas, int maxCount)
+        {
+            if (maxCount <= 0) return 0;
+            lock (_outLock)
+            {
+                int n = Math.Min(_extHydroEvents.Count, maxCount);
+                for (int i = 0; i < n; i++)
+                {
+                    var ev = _extHydroEvents[i];
+                    outTileXs[i] = ev.tileX;
+                    outTileYs[i] = ev.tileY;
+                    outDeltas[i] = ev.delta;
+                }
+                if (n > 0)
+                    _extHydroEvents.RemoveRange(0, n);
+                return n;
+            }
+        }
+
+        public void EnqueueExternalSteamHeat(int[] globalTileXs, int[] globalTileYs, float[] vaporDeltas, float[] heatDeltasC, int count)
+        {
+            if (!IsReady || count <= 0) return;
+            lock (_inLock)
+            {
+                for (int i = 0; i < count && _inSteamTileX.Count < 4096; i++)
+                {
+                    int localTx = globalTileXs[i] - OriginTileX;
+                    int localTy = globalTileYs[i] - OriginTileY;
+                    if (localTx < 1 || localTx >= CoveredTilesW - 1 || localTy < 1 || localTy >= CoveredTilesH - 1)
+                        continue;
+                    _inSteamTileX.Add(localTx);
+                    _inSteamTileY.Add(localTy);
+                    _inSteamVapor.Add(vaporDeltas[i]);
+                    _inSteamHeat.Add(heatDeltasC[i]);
+                }
             }
         }
 
@@ -810,9 +913,14 @@ namespace WeatherExpansionMod.Runtime
             var hoverX = new float[1];
             var hoverY = new float[1];
             var hoverOut = new WeatherEntitySample[1];
+            float[] localCoupleTemp = Array.Empty<float>();
+            float[] localCoupleWindU = Array.Empty<float>();
+            float[] localCoupleWindV = Array.Empty<float>();
+            float[] localCoupleSnow = Array.Empty<float>();
 
             var sw = Stopwatch.StartNew();
             double lastFullMapMs = -1000.0;
+            double lastCoupleMs = -1000.0;
             int lastFullMapReqVer = -1;
 
             while (!_workerStop)
@@ -834,6 +942,12 @@ namespace WeatherExpansionMod.Runtime
                 float[]? hPatchV = null;
                 bool dynDirty = false;
                 WeatherDynamicHeatSource[]? dynHeaters = null;
+                bool coupleReqValid = false;
+                int coupleGx0 = 0, coupleGy0 = 0, coupleW = 0, coupleH = 0;
+                int[]? steamX = null;
+                int[]? steamY = null;
+                float[]? steamVap = null;
+                float[]? steamHeat = null;
 
                 lock (_inLock)
                 {
@@ -842,6 +956,23 @@ namespace WeatherExpansionMod.Runtime
                     targetHz = _inTargetSimHz;
                     viewReq = _inViewReq;
                     mapReq = _inFullMapReq;
+                    coupleReqValid = _inCoupleReqValid && ExternalFluidModActive;
+                    coupleGx0 = _inCoupleGlobalX0;
+                    coupleGy0 = _inCoupleGlobalY0;
+                    coupleW = _inCoupleW;
+                    coupleH = _inCoupleH;
+
+                    if (_inSteamTileX.Count > 0)
+                    {
+                        steamX = _inSteamTileX.ToArray();
+                        steamY = _inSteamTileY.ToArray();
+                        steamVap = _inSteamVapor.ToArray();
+                        steamHeat = _inSteamHeat.ToArray();
+                        _inSteamTileX.Clear();
+                        _inSteamTileY.Clear();
+                        _inSteamVapor.Clear();
+                        _inSteamHeat.Clear();
+                    }
 
                     sampleCount = _inSampleCount;
                     if (sampleCount > 0)
@@ -896,6 +1027,9 @@ namespace WeatherExpansionMod.Runtime
 
                         if (dynDirty)
                             WeatherSimNative.WeatherSim_UploadDynamicHeaters(handle, dynHeaters, dynHeaters?.Length ?? 0);
+
+                        if (steamX != null && steamY != null && steamVap != null && steamHeat != null)
+                            WeatherSimNative.WeatherSim_InjectVaporAndHeat(handle, steamX, steamY, steamVap, steamHeat, steamX.Length);
 
                         int rc = WeatherSimNative.WeatherSim_Step(handle, simDt);
                         if (rc != 0)
@@ -971,6 +1105,26 @@ namespace WeatherExpansionMod.Runtime
                     }
 
                     int evCount = paused ? 0 : WeatherSimNative.WeatherSim_PopFluidEvents(handle, localEvents, localEvents.Length);
+
+                    bool coupleOk = false;
+                    if (!paused && coupleReqValid && coupleW > 0 && coupleH > 0 && (t0 - lastCoupleMs >= 100.0))
+                    {
+                        lastCoupleMs = t0;
+                        int cn = coupleW * coupleH;
+                        if (localCoupleTemp.Length != cn)
+                        {
+                            localCoupleTemp = new float[cn];
+                            localCoupleWindU = new float[cn];
+                            localCoupleWindV = new float[cn];
+                            localCoupleSnow = new float[cn];
+                        }
+                        int localTx0 = coupleGx0 - OriginTileX;
+                        int localTy0 = coupleGy0 - OriginTileY;
+                        coupleOk = WeatherSimNative.WeatherSim_ReadFluidCouplingWindow(
+                            handle, localTx0, localTy0, coupleW, coupleH, 1,
+                            localCoupleTemp, localCoupleWindU, localCoupleWindV, localCoupleSnow) == 0;
+                    }
+
                     WeatherSimNative.WeatherSim_GetStats(handle, out WeatherSimStats st);
 
                     lock (_outLock)
@@ -1030,6 +1184,29 @@ namespace WeatherExpansionMod.Runtime
                             for (int i = 0; i < evCount && _outFluidEvents.Count < 2048; i++)
                                 _outFluidEvents.Add(localEvents[i]);
                         }
+
+                        if (coupleOk)
+                        {
+                            int cn = coupleW * coupleH;
+                            if (_outCoupleTemp.Length != cn)
+                            {
+                                _outCoupleTemp = new float[cn];
+                                _outCoupleWindU = new float[cn];
+                                _outCoupleWindV = new float[cn];
+                                _outCoupleSnow = new float[cn];
+                            }
+                            Array.Copy(localCoupleTemp, _outCoupleTemp, cn);
+                            Array.Copy(localCoupleWindU, _outCoupleWindU, cn);
+                            Array.Copy(localCoupleWindV, _outCoupleWindV, cn);
+                            // Accumulate snow deposition until main/fluid mod consumes it (1:1 conserved)
+                            for (int i = 0; i < cn; i++)
+                                _outCoupleSnow[i] += localCoupleSnow[i];
+                            _outCoupleX0 = coupleGx0;
+                            _outCoupleY0 = coupleGy0;
+                            _outCoupleW = coupleW;
+                            _outCoupleH = coupleH;
+                            _outCoupleSeq++;
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -1070,6 +1247,8 @@ namespace WeatherExpansionMod.Runtime
             // - Otherwise apply evaporations (-1) first to free rainfall budget.
             bool rainFirst = (TotalEvaporatedTiles - TotalRainWaterTiles) >= maxNetEvap;
 
+            bool delegateToExternalFluid = ExternalFluidModActive;
+
             for (int pass = 0; pass < 2; pass++)
             {
                 bool handleRainPass = rainFirst ? (pass == 0) : (pass == 1);
@@ -1091,8 +1270,6 @@ namespace WeatherExpansionMod.Runtime
                         byte f = fluid[gx, gy];
                         if (f == 1 || f == 2 || f == 5)
                         {
-                            // Lower guardrail: once (Evaporated - RainSpawned) >= maxNetEvap, stop removing water tiles
-                            // while restoring GPU cellType=Water so Dalton evaporation still produces water vapor!
                             if ((TotalEvaporatedTiles - TotalRainWaterTiles) >= maxNetEvap)
                             {
                                 if (_tileCellTypes != null && tIdx >= 0 && tIdx < _tileCellTypes.Length)
@@ -1101,7 +1278,18 @@ namespace WeatherExpansionMod.Runtime
                                 continue;
                             }
 
-                            fluid[gx, gy] = 0;
+                            if (delegateToExternalFluid)
+                            {
+                                lock (_outLock)
+                                {
+                                    if (_extHydroEvents.Count < 1024)
+                                        _extHydroEvents.Add(new WeatherFluidEvent { tileX = gx, tileY = gy, delta = -1 });
+                                }
+                            }
+                            else
+                            {
+                                fluid[gx, gy] = 0;
+                            }
                             if (_tileCellTypes != null && tIdx >= 0 && tIdx < _tileCellTypes.Length)
                                 _tileCellTypes[tIdx] = (byte)WeatherCellType.Air;
                             TotalEvaporatedTiles++;
@@ -1114,14 +1302,24 @@ namespace WeatherExpansionMod.Runtime
                     }
                     else if (ev.delta > 0)
                     {
-                        // Upper guardrail: once (RainSpawned - Evaporated) >= maxNetRain, stop spawning water tiles
                         if ((TotalRainWaterTiles - TotalEvaporatedTiles) >= maxNetRain)
                             continue;
 
                         ushort b = blocks != null ? blocks[gx, gy] : world.GetBlock(new Vector2Int(gx, gy));
-                        if (b == 0 && fluid[gx, gy] == 0)
+                        if (b == 0 && (delegateToExternalFluid || fluid[gx, gy] == 0))
                         {
-                            fluid[gx, gy] = 1;
+                            if (delegateToExternalFluid)
+                            {
+                                lock (_outLock)
+                                {
+                                    if (_extHydroEvents.Count < 1024)
+                                        _extHydroEvents.Add(new WeatherFluidEvent { tileX = gx, tileY = gy, delta = +1 });
+                                }
+                            }
+                            else
+                            {
+                                fluid[gx, gy] = 1;
+                            }
                             if (_tileCellTypes != null && tIdx >= 0 && tIdx < _tileCellTypes.Length)
                                 _tileCellTypes[tIdx] = (byte)WeatherCellType.Water;
                             QueueTilePatch(ev.tileX, ev.tileY, (byte)WeatherCellType.Water);
@@ -1525,10 +1723,18 @@ namespace WeatherExpansionMod.Runtime
                 _inSampleCount = 0;
                 _inViewReq.Valid = false;
                 _inFullMapReq.Open = false;
+                _inCoupleReqValid = false;
+                _inSteamTileX.Clear();
+                _inSteamTileY.Clear();
+                _inSteamVapor.Clear();
+                _inSteamHeat.Clear();
             }
             lock (_outLock)
             {
                 _outFluidEvents.Clear();
+                _extHydroEvents.Clear();
+                _outCoupleSeq = 0;
+                _lastConsumedCoupleSeq = 0;
                 _outRgbaSeq = 0;
                 _outPrecipSeq = 0;
                 _outFullMapSeq = 0;

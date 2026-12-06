@@ -292,6 +292,33 @@ WEATHER_API int32_t WeatherSim_PopFluidEvents(
     WeatherFluidEvent* outEvents,
     int32_t maxEvents);
 
+// Soft-compatibility bridge API for external physical fluid/snow mods (e.g. RealisticFluidMod):
+// Samples a tile-resolution window [tileX0, tileX0+tilesW) x [tileY0, tileY0+tilesH) (in sim-local tiles)
+// returning local temperature (deg C), wind (u, v in tiles/s), and ground snow deposition mass.
+// When consumeSnowAccum != 0, transfers accumulated snowAccum out cleanly (zeroing consumed cells so
+// physical snow replaces the flat overlay without double-rendering).
+WEATHER_API int32_t WeatherSim_ReadFluidCouplingWindow(
+    WeatherSimHandle* handle,
+    int32_t tileX0,
+    int32_t tileY0,
+    int32_t tilesW,
+    int32_t tilesH,
+    int32_t consumeSnowAccum,
+    float* outTempC,
+    float* outWindU,
+    float* outWindV,
+    float* outSnowDeposit);
+
+// Injects localized water vapor (qv) and sensible heat (deg C) impulses at sim-local tile coordinates
+// (e.g., Magma + Water/Snow steam bursts from an external fluid mod).
+WEATHER_API int32_t WeatherSim_InjectVaporAndHeat(
+    WeatherSimHandle* handle,
+    const int32_t* tileXs,
+    const int32_t* tileYs,
+    const float* vaporDeltas,
+    const float* heatDeltasC,
+    int32_t count);
+
 // Diagnostics & VRAM stats
 WEATHER_API int32_t WeatherSim_GetStats(WeatherSimHandle* handle, WeatherSimStats* outStats);
 

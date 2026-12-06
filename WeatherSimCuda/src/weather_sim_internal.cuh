@@ -104,6 +104,19 @@ struct WeatherSimDeviceBuffers {
 
     WeatherPrecipCell* d_precipGrid = nullptr;
     int32_t            precipCapacity = 0;
+
+    // External fluid-mod soft-coupling scratch buffers (lazy allocated only when used)
+    float*   d_coupleTemp = nullptr;
+    float*   d_coupleWindU = nullptr;
+    float*   d_coupleWindV = nullptr;
+    float*   d_coupleSnow = nullptr;
+    int32_t  coupleCapacity = 0;
+
+    int32_t* d_steamTileX = nullptr;
+    int32_t* d_steamTileY = nullptr;
+    float*   d_steamVapor = nullptr;
+    float*   d_steamHeat = nullptr;
+    int32_t  steamCapacity = 0;
 };
 
 struct WeatherSimHandle {
@@ -160,3 +173,9 @@ cudaError_t launchSampleMapWindGrid(
     WeatherSimHandle* h,
     int32_t gridW, int32_t gridH);
 cudaError_t launchResolveFluidEvents(WeatherSimHandle* h);
+cudaError_t launchReadFluidCouplingWindow(
+    WeatherSimHandle* h,
+    int32_t tileX0, int32_t tileY0,
+    int32_t tilesW, int32_t tilesH,
+    int32_t consumeSnowAccum);
+cudaError_t launchInjectVaporAndHeat(WeatherSimHandle* h, int32_t count);

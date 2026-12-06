@@ -257,6 +257,28 @@ namespace WeatherExpansionMod.Native
             int maxEvents);
 
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int WeatherSim_ReadFluidCouplingWindow(
+            IntPtr handle,
+            int tileX0,
+            int tileY0,
+            int tilesW,
+            int tilesH,
+            int consumeSnowAccum,
+            [Out] float[] outTempC,
+            [Out] float[] outWindU,
+            [Out] float[] outWindV,
+            [Out] float[] outSnowDeposit);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int WeatherSim_InjectVaporAndHeat(
+            IntPtr handle,
+            [In] int[] tileXs,
+            [In] int[] tileYs,
+            [In] float[] vaporDeltas,
+            [In] float[] heatDeltasC,
+            int count);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int WeatherSim_GetStats(IntPtr handle, out WeatherSimStats outStats);
     }
 }

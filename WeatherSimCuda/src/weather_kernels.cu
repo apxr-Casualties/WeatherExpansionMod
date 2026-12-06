@@ -2079,3 +2079,139 @@ cudaError_t launchResolveFluidEvents(WeatherSimHandle* h) {
         h->d.d_fluidEvents, h->d.d_fluidEventCount, h->d.fluidEventCapacity);
     return cudaGetLastError();
 }
+
+// Soft-compatibility bridge kernels for external physical fluid/snow mods
+__global__ void kReadFluidCouplingWindow(
+    int32_t W, int32_t H, int32_t sub,
+    int32_t tileX0, int32_t tileY0,
+    int32_t tilesW, int32_t tilesH,
+    int32_t consumeSnowAccum,
+    const float* __restrict__ u,
+    const float* __restrict__ v,
+    const float* __restrict__ T,
+    float* __restrict__ snowAccum,
+    float* __restrict__ outTempC,
+    float* __restrict__ outWindU,
+    float* __restrict__ outWindV,
+    float* __restrict__ outSnowDeposit)
+{
+    int32_t lx = blockIdx.x * blockDim.x + threadIdx.x;
+    int32_t ly = blockIdx.y * blockDim.y + threadIdx.y;
+    if (lx >= tilesW || ly >= tilesH) return;
+
+    int32_t tx = tileX0 + lx;
+    int32_t ty = tileY0 + ly;
+    int32_t outIdx = ly * tilesW + lx;
+
+    float sumT = 0.0f;
+    float sumU = 0.0f;
+    float sumV = 0.0f;
+    float sumSnow = 0.0f;
+    int32_t cnt = 0;
+
+    int32_t baseX = tx * sub;
+    int32_t baseY = ty * sub;
+    for (int32_t dy = 0; dy < sub; ++dy) {
+        int32_t j = baseY + dy;
+        if (j < 0 || j >= H) continue;
+        for (int32_t dx = 0; dx < sub; ++dx) {
+            int32_t i = baseX + dx;
+            if (i < 0 || i >= W) continue;
+            int32_t id = j * W + i;
+            sumT += T[id];
+            sumU += 0.5f * (u[j * (W + 1) + i] + u[j * (W + 1) + i + 1]);
+            sumV += 0.5f * (v[j * W + i] + v[(j + 1) * W + i]);
+            float s = snowAccum[id];
+            if (s > 0.0f) {
+                sumSnow += s;
+                if (consumeSnowAccum != 0) {
+                    snowAccum[id] = 0.0f;
+                }
+            }
+            cnt++;
+        }
+    }
+
+    if (cnt > 0) {
+        float inv = 1.0f / (float)cnt;
+        outTempC[outIdx] = sumT * inv;
+        outWindU[outIdx] = sumU * inv;
+        outWindV[outIdx] = sumV * inv;
+        outSnowDeposit[outIdx] = sumSnow;
+    } else {
+        outTempC[outIdx] = 20.0f;
+        outWindU[outIdx] = 0.0f;
+        outWindV[outIdx] = 0.0f;
+        outSnowDeposit[outIdx] = 0.0f;
+    }
+}
+
+__global__ void kInjectVaporAndHeat(
+    int32_t W, int32_t H, int32_t sub,
+    const int32_t* __restrict__ tileXs,
+    const int32_t* __restrict__ tileYs,
+    const float* __restrict__ vaporDeltas,
+    const float* __restrict__ heatDeltasC,
+    int32_t count,
+    const uint8_t* __restrict__ cellType,
+    float* __restrict__ T,
+    float* __restrict__ qv,
+    float* __restrict__ qc)
+{
+    int32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+
+    int32_t tx = tileXs[idx];
+    int32_t ty = tileYs[idx];
+    float dVap = fminf(fmaxf(vaporDeltas[idx], 0.0f), 0.04f);
+    float dHeat = fminf(fmaxf(heatDeltasC[idx], -10.0f), 18.0f);
+
+    int32_t baseX = tx * sub;
+    int32_t baseY = ty * sub;
+    float share = 1.0f / (float)(sub * sub);
+
+    for (int32_t dy = 0; dy < sub; ++dy) {
+        int32_t j = baseY + dy;
+        if (j < 1 || j >= H - 1) continue;
+        for (int32_t dx = 0; dx < sub; ++dx) {
+            int32_t i = baseX + dx;
+            if (i < 1 || i >= W - 1) continue;
+            int32_t id = j * W + i;
+            if (cellType[id] == WEATHER_CELL_SOLID) continue;
+
+            atomicAdd(&T[id], dHeat * share);
+            // Split steam burst between humid vapor (qv) and immediate visible steam mist (qc)
+            atomicAdd(&qv[id], dVap * 0.65f * share);
+            atomicAdd(&qc[id], dVap * 0.35f * share);
+        }
+    }
+}
+
+cudaError_t launchReadFluidCouplingWindow(
+    WeatherSimHandle* h,
+    int32_t tileX0, int32_t tileY0,
+    int32_t tilesW, int32_t tilesH,
+    int32_t consumeSnowAccum)
+{
+    int sub = (h->cfg.subdivision >= 1 && h->cfg.subdivision <= 4) ? h->cfg.subdivision : 2;
+    dim3 block(16, 16);
+    dim3 grid((tilesW + 15) / 16, (tilesH + 15) / 16);
+    kReadFluidCouplingWindow<<<grid, block, 0, h->stream>>>(
+        h->cfg.width, h->cfg.height, sub,
+        tileX0, tileY0, tilesW, tilesH, consumeSnowAccum,
+        h->d.u, h->d.v, h->d.T, h->d.snowAccum,
+        h->d.d_coupleTemp, h->d.d_coupleWindU, h->d.d_coupleWindV, h->d.d_coupleSnow);
+    return cudaGetLastError();
+}
+
+cudaError_t launchInjectVaporAndHeat(WeatherSimHandle* h, int32_t count) {
+    if (count <= 0) return cudaSuccess;
+    int sub = (h->cfg.subdivision >= 1 && h->cfg.subdivision <= 4) ? h->cfg.subdivision : 2;
+    int threads = 128;
+    int blocks = (count + threads - 1) / threads;
+    kInjectVaporAndHeat<<<blocks, threads, 0, h->stream>>>(
+        h->cfg.width, h->cfg.height, sub,
+        h->d.d_steamTileX, h->d.d_steamTileY, h->d.d_steamVapor, h->d.d_steamHeat,
+        count, h->d.cellType, h->d.T, h->d.qv, h->d.qc);
+    return cudaGetLastError();
+}
